@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Cosmic Symphony iOS</title>
+    <style>
+        :root {
+            --accent: #00ff88;
+            --bg: #000000;
+        }
+
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: var(--bg); 
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+            touch-action: none; /* 禁止 iOS 默认触摸行为 */
+        }
+
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; z-index: 1; }
+
+        /* iOS 风格的启动界面 */
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9);
+            backdrop-filter: blur(15px);
+            -webkit-backdrop-filter: blur(15px);
+            z-index: 100;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            transition: opacity 0.6s ease;
+        }
+
+        .btn-start {
+            padding: 16px 48px;
+            font-size: 18px;
+            font-weight: 600;
+            color: #000;
+            background: var(--accent);
+            border: none;
+            border-radius: 30px;
+            box-shadow: 0 0 20px rgba(0, 255, 136, 0.4);
+            cursor: pointer;
+            margin-top: 20px;
+        }
+
+        /* 状态栏 HUD */
+        #hud {
+            position: absolute; top: 0; left: 0; width: 100%;
+            padding: 20px; box-sizing: border-box;
+            display: flex; justify-content: space-between;
+            z-index: 10; pointer-events: none;
+        }
+        
+        .status-pill {
+            background: rgba(255,255,255,0.1);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 12px; color: white;
+            border: 1px solid rgba(255,255,255,0.1);
+            display: flex; align-items: center; gap: 8px;
+        }
+
+        .dot { width: 8px; height: 8px; background: #555; border-radius: 50%; transition: 0.3s; }
+        .dot.active { background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+
+        /* 隐藏视频元素，但在 iOS 上必须存在且属性正确 */
+        #video-input {
+            position: absolute; top: -1000px; left: -1000px;
+            width: 1px; height: 1px;
+            opacity: 0; pointer-events: none;
+        }
+
+        /* 加载文字 */
+        .loading-text {
+            color: #666; font-size: 12px; margin-top: 15px; letter-spacing: 1px;
+        }
+
+    </style>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1 style="color:white; font-weight:300; letter-spacing: 2px; margin:0;">COSMIC SYMPHONY</h1>
+        <div class="loading-text" id="loader-text">Loading Neural Engine...</div>
+        <button class="btn-start" id="start-btn" style="display:none">START EXPERIENCE</button>
+        <p style="color:#444; font-size:10px; margin-top:30px;">Requires Camera & Sound</p>
+    </div>
+
+    <div id="hud">
+        <div class="status-pill">
+            <div class="dot" id="status-dot"></div>
+            <span id="status-text">System Idle</span>
+        </div>
+        <div class="status-pill" id="fps-counter">60 FPS</div>
+    </div>
+
+    <video id="video-input" playsinline webkit-playsinline muted autoplay></video>
+    
+    <div id="canvas-container"></div>
+
+    <audio id="bgm" loop crossorigin="anonymous" src="https://cdn.pixabay.com/download/audio/2023/06/26/audio_f5749f7572.mp3?filename=cyberpunk-beat-154247.mp3"></audio>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        // --- 配置 ---
+        const CONFIG = {
+            particleCount: 6000, // 移动端优化：减少粒子数，依靠 Bloom 提升效果
+            touchRange: 60,
+            colors: {
+                base: new THREE.Color('#0044ff'),
+                active: new THREE.Color('#00ff88'),
+                hot: new THREE.Color('#ff00aa')
+            }
+        };
+
+        // --- 全局变量 ---
+        let scene, camera, renderer, composer;
+        let particles, geometry, material;
+        let positions, velocities, colors, sizes, life;
+        let audioContext, analyser, dataArray;
+        let time = 0;
+        
+        // 手势状态
+        let handsData = []; // 存储多只手的数据
+        let drawPoints = []; // 绘图轨迹
+
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+
+        // --- 初始化入口 ---
+        const startBtn = document.getElementById('start-btn');
+        const overlay = document.getElementById('overlay');
+
+        // 模拟资源加载
+        setTimeout(() => {
+            document.getElementById('loader-text').style.display = 'none';
+            startBtn.style.display = 'block';
+        }, 1500);
+
+        startBtn.addEventListener('click', async () => {
+            overlay.style.opacity = 0;
+            setTimeout(() => overlay.remove(), 800);
+            
+            // iOS Audio Context 解锁
+            initAudio();
+            
+            initThree();
+            await initVision();
+        });
+
+        // --- 音频系统 ---
+        function initAudio() {
+            const audio = document.getElementById('bgm');
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            const source = audioContext.createMediaElementSource(audio);
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = 64; // 低频采样，性能更好
+            source.connect(analyser);
+            analyser.connect(audioContext.destination);
+            dataArray = new Uint8Array(analyser.frequencyBinCount);
+            
+            audio.play().then(() => {
+                console.log("Audio started");
+            }).catch(e => console.warn("Audio autoplay blocked", e));
+        }
+
+        // --- Three.js 核心 ---
+        function initThree() {
+            const container = document.getElementById('canvas-container');
+
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000000, 0.003);
+
+            camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 80;
+
+            renderer = new THREE.WebGLRenderer({ powerPreference: "high-performance", antialias: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // 限制像素比以优化性能
+            container.appendChild(renderer.domElement);
+
+            // --- 后处理 (Bloom) ---
+            const renderScene = new RenderPass(scene, camera);
+            
+            // Bloom 参数：强度，半径，阈值
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = 0;
+            bloomPass.strength = 1.2; // 强烈的发光
+            bloomPass.radius = 0.5;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            createParticles();
+            createBackground();
+
+            window.addEventListener('resize', onResize);
+            animate();
+        }
+
+        function createBackground() {
+            // 添加一些背景大恒星
+            const bgGeo = new THREE.BufferGeometry();
+            const bgCount = 200;
+            const bgPos = new Float32Array(bgCount * 3);
+            for(let i=0; i<bgCount*3; i++) {
+                bgPos[i] = (Math.random() - 0.5) * 400;
+            }
+            bgGeo.setAttribute('position', new THREE.BufferAttribute(bgPos, 3));
+            const bgMat = new THREE.PointsMaterial({
+                size: 2, color: 0x555555, sizeAttenuation: true, transparent:true, opacity:0.5
+            });
+            const stars = new THREE.Points(bgGeo, bgMat);
+            scene.add(stars);
+        }
+
+        function createParticles() {
+            geometry = new THREE.BufferGeometry();
+            positions = new Float32Array(CONFIG.particleCount * 3);
+            velocities = new Float32Array(CONFIG.particleCount * 3);
+            colors = new Float32Array(CONFIG.particleCount * 3);
+            sizes = new Float32Array(CONFIG.particleCount);
+            life = new Float32Array(CONFIG.particleCount); // 用于轨迹消失
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                resetParticle(i, true);
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+            // 使用自定义着色器纹理让 Bloom 效果更好
+            const sprite = createDiscTexture();
+
+            material = new THREE.PointsMaterial({
+                size: 1.0,
+                map: sprite,
+                vertexColors: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                opacity: 0.9
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+        }
+
+        function resetParticle(i, randomPos = false) {
+            const r = 50 + Math.random() * 50;
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.random() * Math.PI;
+
+            positions[i*3] = r * Math.sin(phi) * Math.cos(theta);
+            positions[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+            positions[i*3+2] = r * Math.cos(phi);
+
+            velocities[i*3] = 0;
+            velocities[i*3+1] = 0;
+            velocities[i*3+2] = 0;
+
+            colors[i*3] = CONFIG.colors.base.r;
+            colors[i*3+1] = CONFIG.colors.base.g;
+            colors[i*3+2] = CONFIG.colors.base.b;
+            
+            sizes[i] = Math.random() * 1.5;
+            life[i] = 0; // 0 = normal, >0 = trail mode
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            time += 0.01;
+
+            // 获取音频数据 (Bass 主要是数组前几位)
+            let audioLevel = 0;
+            if (analyser) {
+                analyser.getByteFrequencyData(dataArray);
+                audioLevel = dataArray[4] / 255.0; // 取低频
+            }
+
+            updateParticles(audioLevel);
+            composer.render(); // 使用后处理渲染
+        }
+
+        function updateParticles(audioLevel) {
+            const pos = geometry.attributes.position.array;
+            const vel = geometry.attributes.velocity; // we use array var 'velocities'
+            const col = geometry.attributes.color.array;
+            const sz = geometry.attributes.size.array;
+
+            // 双手交互逻辑
+            let hand1 = handsData[0] || null;
+            let hand2 = handsData[1] || null;
+
+            // 绘图点管理 (淡出)
+            if (drawPoints.length > 0) {
+                // 移除旧点
+                if (Math.random() > 0.8) drawPoints.shift();
+            }
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                const idx = i * 3;
+                let px = pos[idx], py = pos[idx+1], pz = pos[idx+2];
+                let vx = velocities[idx], vy = velocities[idx+1], vz = velocities[idx+2];
+
+                // 1. 基础运动：旋转 + 音频脉冲
+                const baseSpeed = 0.05 + audioLevel * 0.1;
+                // 简单的漩涡力场
+                const angle = time * 0.2;
+                const rotX = px * Math.cos(0.01) - pz * Math.sin(0.01);
+                const rotZ = px * Math.sin(0.01) + pz * Math.cos(0.01);
+                
+                // 阻尼
+                vx *= 0.95; vy *= 0.95; vz *= 0.95;
+
+                // 回归中心力
+                vx -= px * 0.0005;
+                vy -= py * 0.0005;
+                vz -= pz * 0.0005;
+
+                // 2. 交互逻辑
+                let targetColor = CONFIG.colors.base;
+                let targetSize = 1.0 + audioLevel * 3.0; // 随音乐变大
+
+                if (hand1) {
+                    const d1 = distSq(px, py, pz, hand1.x, hand1.y, hand1.z);
+                    
+                    // ☝️ 食指绘图模式 (Index Finger)
+                    if (hand1.gesture === 'INDEX') {
+                        // 粒子被吸引到指尖轨迹
+                        if (d1 < 1000) {
+                           vx += (hand1.x - px) * 0.05;
+                           vy += (hand1.y - py) * 0.05;
+                           vz += (hand1.z - pz) * 0.05;
+                           targetColor = CONFIG.colors.active;
+                           life[i] = 1.0; // 标记为轨迹粒子
+                        }
+                    } 
+                    // ✊ 握拳：黑洞
+                    else if (hand1.gesture === 'FIST') {
+                        if (d1 < 5000) {
+                            const f = 200 / (d1 + 10);
+                            vx += (hand1.x - px) * f * 0.02;
+                            vy += (hand1.y - py) * f * 0.02;
+                            vz += (hand1.z - pz) * f * 0.02;
+                            targetColor = CONFIG.colors.hot;
+                        }
+                    }
+                    // 🖐 张开：斥力
+                    else {
+                        if (d1 < 2000) {
+                            const f = (2000 - d1) * 0.001;
+                            vx -= (hand1.x - px) * f;
+                            vy -= (hand1.y - py) * f;
+                            vz -= (hand1.z - pz) * f;
+                        }
+                    }
+                }
+
+                // 👐 双手共鸣：如果两只手都在，粒子连线
+                if (hand1 && hand2) {
+                    // 计算点到线段(两手之间)的距离，如果近，则吸附
+                    // 简化版：取中点
+                    const mx = (hand1.x + hand2.x) / 2;
+                    const my = (hand1.y + hand2.y) / 2;
+                    const mz = (hand1.z + hand2.z) / 2;
+                    const dMid = distSq(px, py, pz, mx, my, mz);
+                    
+                    if (dMid < 3000) {
+                        // 产生强烈震动
+                        vx += (Math.random()-0.5) * 1.5;
+                        vy += (Math.random()-0.5) * 1.5;
+                        vz += (Math.random()-0.5) * 1.5;
+                        targetColor = new THREE.Color('#ffffff'); // 闪电白
+                        targetSize = 4.0;
+                    }
+                }
+
+                // 更新物理
+                pos[idx] += vx;
+                pos[idx+1] += vy;
+                pos[idx+2] += vz;
+                
+                velocities[idx] = vx;
+                velocities[idx+1] = vy;
+                velocities[idx+2] = vz;
+
+                // 颜色平滑过渡
+                col[idx] += (targetColor.r - col[idx]) * 0.1;
+                col[idx+1] += (targetColor.g - col[idx+1]) * 0.1;
+                col[idx+2] += (targetColor.b - col[idx+2]) * 0.1;
+
+                sz[i] += (targetSize - sz[i]) * 0.1;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            geometry.attributes.color.needsUpdate = true;
+            geometry.attributes.size.needsUpdate = true;
+        }
+
+        function distSq(x1, y1, z1, x2, y2, z2) {
+            return (x1-x2)**2 + (y1-y2)**2 + (z1-z2)**2;
+        }
+
+        // --- 视觉识别 ---
+        async function initVision() {
+            const video = document.getElementById('video-input');
+            
+            // MediaPipe Hands 初始化
+            const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+            
+            hands.setOptions({
+                maxNumHands: 2, // 开启双手支持
+                modelComplexity: 1, // 0=最快(Lite), 1=普通(Full). 移动端建议 1 保证精度
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+
+            hands.onResults(results => {
+                handsData = [];
+                if (results.multiHandLandmarks) {
+                    for (const landmarks of results.multiHandLandmarks) {
+                        handsData.push(processHand(landmarks));
+                    }
+                }
+                
+                // 更新 UI
+                if (handsData.length > 0) {
+                    statusDot.classList.add('active');
+                    statusText.innerText = `${handsData.length} Hand(s) Connected`;
+                } else {
+                    statusDot.classList.remove('active');
+                    statusText.innerText = "Searching Signal...";
+                }
+            });
+
+            // 启动摄像头 (针对 iOS 优化的参数)
+            const camera = new Camera(video, {
+                onFrame: async () => await hands.send({image: video}),
+                width: 320, // 降低分辨率以提高 FPS
+                height: 240
+            });
+            await camera.start();
+        }
+
+        function processHand(lm) {
+            // 坐标映射
+            const x = (0.5 - lm[9].x) * 160; // 使用中指根部(9)作为手掌中心更稳定
+            const y = (0.5 - lm[9].y) * 120;
+            const z = 0;
+
+            // 手势判断
+            const isExt = (tip, pip) => lm[tip].y < lm[pip].y; // 简单的Y轴判断(假设手向上)
+            // 实际上 MediaPipe 最好用距离判断
+            const dist = (i, j) => Math.hypot(lm[i].x - lm[j].x, lm[i].y - lm[j].y);
+            const isFingerOpen = (tip, pip) => dist(tip, 0) > dist(pip, 0) * 1.2;
+
+            const indexOpen = isFingerOpen(8, 6);
+            const middleOpen = isFingerOpen(12, 10);
+            const ringOpen = isFingerOpen(16, 14);
+            const pinkyOpen = isFingerOpen(20, 18);
+            
+            let gesture = 'PALM';
+            const openCount = (indexOpen?1:0) + (middleOpen?1:0) + (ringOpen?1:0) + (pinkyOpen?1:0);
+
+            if (openCount === 0) gesture = 'FIST';
+            else if (openCount === 1 && indexOpen) gesture = 'INDEX';
+            else gesture = 'PALM';
+
+            // 指尖坐标 (用于绘图)
+            const tipX = (0.5 - lm[8].x) * 160;
+            const tipY = (0.5 - lm[8].y) * 120;
+
+            return { x, y, z, gesture, tipX, tipY };
+        }
+
+        function onResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function createDiscTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(16, 16, 14, 0, Math.PI*2);
+            ctx.fill();
+            const tex = new THREE.Texture(canvas);
+            tex.needsUpdate = true;
+            return tex;
+        }
+    </script>
+</body>
+</html>
